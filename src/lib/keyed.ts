@@ -32,6 +32,40 @@ function fmtValue(v: unknown): string {
   return String(v);
 }
 
+/** 值是一段内联的 JSON 对象 / 数组时解析出来,否则返回 undefined。
+ *  同一段 JSON 在配置里可能裸写(YAML 当成 map)、加引号(字符串)或落到逐行兜底(原文),
+ *  三种都要展开成同样的子项,两侧才能对上。flow 为真时也接受 YAML 的 {a: 1} / [a, b] 写法。 */
+function inlineStruct(s: string, flow: boolean): object | undefined {
+  const t = s.trim();
+  if (!/^[{[]/.test(t) || !/[}\]]$/.test(t)) return undefined;
+  try {
+    const v: unknown = JSON.parse(t);
+    if (v && typeof v === "object") return v;
+  } catch {
+    // 不是 JSON,下面再按 YAML flow 试
+  }
+  if (flow) {
+    const d = parseDocument(t, { uniqueKeys: false });
+    if (!d.errors.length && (isMap(d.contents) || isSeq(d.contents))) return d.toJS() as object;
+  }
+  return undefined;
+}
+
+/** 把 JS 值展开成条目:对象 → a.b,数组 → a[0],与 walkYaml 的路径写法一致。 */
+function walkJs(v: unknown, path: string, out: Entry[], line: number | null) {
+  if (typeof v === "string") v = inlineStruct(v, false) ?? v;
+  if (Array.isArray(v)) {
+    if (!v.length) out.push({ key: path, value: "[]", line });
+    else v.forEach((it, i) => walkJs(it, `${path}[${i}]`, out, line));
+  } else if (v && typeof v === "object") {
+    const ks = Object.keys(v);
+    if (!ks.length) out.push({ key: path, value: "{}", line });
+    else for (const k of ks) walkJs((v as Record<string, unknown>)[k], path ? `${path}.${k}` : k, out, line);
+  } else {
+    out.push({ key: path, value: fmtValue(v), line });
+  }
+}
+
 /** 递归展开 YAML 节点。line 为该节点 key 所在行。 */
 function walkYaml(
   node: unknown,
@@ -66,7 +100,7 @@ function walkYaml(
       : isAlias(node)
         ? node.resolve(doc)?.toJSON()
         : null;
-    out.push({ key: path, value: fmtValue(v), line });
+    walkJs(v, path, out, line);
   }
 }
 
@@ -154,7 +188,7 @@ function propertiesEntries(text: string): Entry[] {
     const m = logical.match(/^((?:\\.|[^\\\s=:])*)\s*[=:]?\s*(.*)$/s)!;
     const key = unescapeProps(m[1]);
     const value = unescapeProps(m[2].replace(/\s+$/, ""));
-    out.push({ key, value: fmtText(value), line });
+    walkJs(value, key, out, line);
   }
   return out;
 }
@@ -188,13 +222,19 @@ function lineEntries(text: string, mode: LineMode): Entry[] {
       continue;
     }
     let key = unquote(m[1].trim());
-    let value = unquote(m[3].trim());
+    const rawValue = m[3].trim();
+    let value = unquote(rawValue);
     const multi =
-      mode === "yaml" ? multilineValue(m[3].trim(), lines, idx + 1, indentOf(src)) : null;
+      mode === "yaml" ? multilineValue(rawValue, lines, idx + 1, indentOf(src)) : null;
     if (multi) {
       value = fmtText(multi.value);
       idx += multi.used;
     }
+    // 没加引号的 {…} / […] 在 YAML 里本来就是 map / 数组,按 flow 解析;加了引号的只认 JSON
+    const struct = inlineStruct(
+      multi ? multi.value : value,
+      mode === "yaml" && !multi && value === rawValue
+    );
     if (mode === "toml" && section) key = `${section}.${key}`;
     if (mode === "yaml" && m[2] === ":") {
       const indent = indentOf(src);
@@ -203,7 +243,8 @@ function lineEntries(text: string, mode: LineMode): Entry[] {
       if (value === "") stack.push({ indent, key });
       key = full;
     }
-    out.push({ key, value, line });
+    if (struct) walkJs(struct, key, out, line);
+    else out.push({ key, value, line });
   }
   if (mode !== "yaml") return out;
   // yaml 兜底:去掉只起分组作用的父级行(如 `db:`),它们的子项已带完整路径
